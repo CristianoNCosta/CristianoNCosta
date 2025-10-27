@@ -1,0 +1,171 @@
+#!/bin/bash
+
+# ==============================================================================
+# CONFIG
+# ==============================================================================
+
+# Defines the number of threads/CPUs to be used
+N_THREADS=8
+
+# Directory
+RAW_DATA_DIR="raw_data"
+QC_DIR="qc_results"
+TRIM_DIR="trimmed_data"
+ALIGN_DIR="alignment"
+COUNT_DIR="feature_counts"
+GENOME_DIR="genome_index"
+
+# Input files
+SAMPLE_NAME="Sample_A"
+R1_IN="${RAW_DATA_DIR}/${SAMPLE_NAME}_R1.fastq.gz"
+R2_IN="${RAW_DATA_DIR}/${SAMPLE_NAME}_R2.fastq.gz"
+
+# Annotation files (GTF) and Genoma Index (Hisat2)
+GTF_FILE="${GENOME_DIR}/annotation.gtf"
+HISAT2_INDEX="${GENOME_DIR}/genome_hisat2_index" 
+
+# Adjust path to Trimmomatic
+ADAPTERS_FILE="/path/to/Trimmomatic/adapters/TruSeq3-PE.fa" # 
+
+# New directories
+mkdir -p "$QC_DIR" "$TRIM_DIR" "$ALIGN_DIR" "$COUNT_DIR"
+
+echo "starting pipeline: $SAMPLE_NAME"
+echo "Threads: $N_THREADS"
+echo "----------------------------------------------------"
+
+# ==============================================================================
+# 1. QUALITY CONTROL (FASTQC)
+# ==============================================================================
+
+echo "Step 1: FASTQC Starting...."
+fastqc -t $N_THREADS -o "$QC_DIR" "$R1_IN" "$R2_IN"
+
+# Error check 
+if [ $? -ne 0 ]; then
+    echo "ERRO: FASTQC failed. Aborting."
+    exit 1
+fi
+echo "FASTQC executed."
+echo "----------------------------------------------------"
+
+
+# ==============================================================================
+# 2. REMOVE ADAPTERS AND QUALITY (TRIMMOMATIC)
+# ==============================================================================
+
+echo "Step 2: TRIMMOMATIC - Remove adapter and quality cleaning..."
+
+R1_TRIM_P="${TRIM_DIR}/${SAMPLE_NAME}_R1_paired.fastq.gz"    # Paired (Read 1)
+R1_TRIM_U="${TRIM_DIR}/${SAMPLE_NAME}_R1_unpaired.fastq.gz"  # Unpaired (Read 1)
+R2_TRIM_P="${TRIM_DIR}/${SAMPLE_NAME}_R2_paired.fastq.gz"    # Paired (Read 2)
+R2_TRIM_U="${TRIM_DIR}/${SAMPLE_NAME}_R2_unpaired.fastq.gz"  # Unpaired (Read 2)
+
+# Trimmomatic Parameters
+TRIM_PARAMS="ILLUMINACLIP:$ADAPTERS_FILE:2:30:10 LEADING:3 TRAILING:3 SLIDINGWINDOW:4:15 MINLEN:36"
+
+# Command Trimmomatic (PE = Paired End)
+trimmomatic PE -threads $N_THREADS \
+    "$R1_IN" "$R2_IN" \
+    "$R1_TRIM_P" "$R1_TRIM_U" \
+    "$R2_TRIM_P" "$R2_TRIM_U" \
+    $TRIM_PARAMS
+
+if [ $? -ne 0 ]; then
+    echo "ERRO: TRIMMOMATIC failed. Aborting."
+    exit 1
+fi
+echo "TRIMMOMATIC done."
+echo "----------------------------------------------------"
+
+# ==============================================================================
+# 3. POST-CUT QUALITY CONTROL (FASTQC + MULTIQC)
+# ==============================================================================
+
+echo "Step 3a: FASTQC post-cut..."
+fastqc -t $N_THREADS -o "$QC_DIR" "$R1_TRIM_P" "$R2_TRIM_P"
+
+if [ $? -ne 0 ]; then
+    echo "WARNING: Post-cut FASTQC may have failed, but the pipeline continues"
+fi
+echo "FASTQC post-cut concluded."
+
+echo "Step 3b: MULTIQC to consolidate the results..."
+#MultiQC will fetch results of all FastQC (.html and .zip) in the directory
+multiqc "$QC_DIR" -o "$QC_DIR" -n "MultiQC_Relatorio_Geral"
+
+if [ $? -ne 0 ]; then
+    echo "WARNING: MULTIQC failed, but the pipeline continues"
+fi
+echo "MULTIQC concluded. Check the file $QC_DIR/MultiQC_Relatorio_Geral.html"
+echo "----------------------------------------------------"
+
+
+# ==============================================================================
+# 4. GENOME ALIGNMENT (HISAT2)
+# ==============================================================================
+
+echo "Step 4: HISAT2 - ALIGNMENT TO THE REFERENCE GENOME..."
+
+SAM_OUT="${ALIGN_DIR}/${SAMPLE_NAME}.sam"
+BAM_OUT="${ALIGN_DIR}/${SAMPLE_NAME}.bam"
+SORTED_BAM_OUT="${ALIGN_DIR}/${SAMPLE_NAME}_sorted.bam"
+
+# Alignment (clean paired reads)
+hisat2 -p $N_THREADS \
+    -x "$HISAT2_INDEX" \
+    -1 "$R1_TRIM_P" \
+    -2 "$R2_TRIM_P" \
+    -S "$SAM_OUT"
+
+if [ $? -ne 0 ]; then
+    echo "ERRO: HISAT2 failed. Abort."
+    exit 1
+fi
+echo "HISAT2 done. Converting SAM to BAM and sorting..."
+
+# Conversion and Ordering (samtools)
+# SAM to BAM
+samtools view -@ $N_THREADS -bS "$SAM_OUT" > "$BAM_OUT"
+
+# Orderning (next FeatureCounts)
+samtools sort -@ $N_THREADS "$BAM_OUT" -o "$SORTED_BAM_OUT"
+
+# BAM Index
+samtools index "$SORTED_BAM_OUT"
+
+# Removing intermediate files to save space (OPTIONAL!)
+rm "$SAM_OUT" "$BAM_OUT"
+
+echo "BAM alignment and preparation completed: $SORTED_BAM_OUT"
+echo "----------------------------------------------------"
+
+
+# ==============================================================================
+# 5. FEATURECOUNTS
+# ==============================================================================
+
+echo "Step 5: FEATURECOUNTS - Count reads by feature (gene)..."
+
+COUNT_OUT="${COUNT_DIR}/${SAMPLE_NAME}_gene_counts.txt"
+SUMMARY_OUT="${COUNT_DIR}/${SAMPLE_NAME}_gene_counts.summary"
+
+# FeatureCounts (Common parameters for paired-end stranded RNA-Seq - SET THE -s PARAMETER!)
+# -p: paired-end
+# -t exon: Count features: 'exon' (according to GTF)
+# -g gene_id: Group by'gene_id'
+# -s 0, 1 ou 2: Direction (0=Not-stranded, 1=Stranded, 2=Reverse stranded) -> **CRITICAL ADJUST**
+featureCounts -p -t "exon" -g "gene_id" -a "$GTF_FILE" \
+    -o "$COUNT_OUT" \
+    -T $N_THREADS \
+    -s 0 \
+    "$SORTED_BAM_OUT"
+
+if [ $? -ne 0 ]; then
+    echo "ERRO: FEATURECOUNTS failed. Aborting."
+    exit 1
+fi
+
+echo "Features count Done. Results: $COUNT_OUT"
+echo "----------------------------------------------------"
+echo "RNA-Seq pipeline successfully completed for the sample: $SAMPLE_NAME"
